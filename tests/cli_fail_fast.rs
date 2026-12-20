@@ -26,6 +26,7 @@ fn unknown_bare_command_fails_without_booting() {
     let workspace = fresh_workspace("unknown");
     let output = wrap()
         .current_dir(&workspace)
+        .env("XDG_CONFIG_HOME", &workspace)
         .args(["definitely-not-a-wrap-command"])
         .output()
         .expect("run wrap");

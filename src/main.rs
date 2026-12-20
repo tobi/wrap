@@ -17,9 +17,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use microsandbox::{
-    ExecEvent, LogLevel, NetworkPolicy, NetworkProfile, Sandbox, Snapshot,
+    Checkpoint, ExecEvent, LogLevel, NetworkPolicy, NetworkProfile, Sandbox, Snapshot,
     logs::{LogOptions, LogSource},
-    sandbox::{PullPolicy, SandboxHandle, SandboxStatus, StatVirtualization},
+    sandbox::{PullPolicy, SandboxStatus, StatVirtualization},
     size::SizeExt,
 };
 use sha2::{Digest, Sha256};
@@ -70,6 +70,7 @@ static HOST_COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Parser, Debug)]
 #[command(
     name = "wrap",
+    version,
     about = "Enter a cached microVM from a layered snapshot"
 )]
 struct Cli {
@@ -260,7 +261,7 @@ async fn run() -> Result<u8> {
     let resources = vm_resources(&cli, &cfg)?;
 
     let base_snapshot = ensure_base_snapshot(&ui, &cfg, cli.rebuild, &secrets).await?;
-    let base_layout = base_layout_identity(&base_snapshot, &cfg, &secrets).await?;
+    let base_layout = base_layout_identity(&base_snapshot, &cfg, &secrets);
 
     let name = sandbox_name(&cwd)?;
     let (sandbox, kind) = open_or_create_session(
@@ -268,7 +269,7 @@ async fn run() -> Result<u8> {
         &cli,
         &cfg,
         resources,
-        &base_snapshot,
+        &base_snapshot.1,
         &base_layout,
         &name,
         &cwd,
@@ -436,10 +437,7 @@ fn print_new_log_hits(
     (entries.len(), printed)
 }
 
-async fn system_entries(
-    sandbox: &SandboxHandle,
-    opts: &LogOptions,
-) -> Result<Vec<(String, String)>> {
+async fn system_entries(sandbox: &Sandbox, opts: &LogOptions) -> Result<Vec<(String, String)>> {
     let entries = sandbox.logs(opts).await?;
     Ok(entries
         .iter()
@@ -530,12 +528,12 @@ fn build_stages(cfg: &config::Config) -> Result<Vec<BuildStage>> {
             lineage.update(id.as_bytes());
             lineage.update([0]);
             lineage.update(script.as_bytes());
-            let digest = format!("{:x}", lineage.clone().finalize());
+            let digest = hex_encode(&lineage.clone().finalize()[..8]);
             let snapshot = format!(
                 "{BASE_SNAPSHOT_PREFIX}-{:02}-{}-{}",
                 index + 1,
                 stage_slug(&id),
-                &digest[..16]
+                digest
             );
             BuildStage {
                 id,
@@ -655,36 +653,59 @@ async fn ensure_base_snapshot(
     cfg: &config::Config,
     rebuild: bool,
     secrets: &config::ResolvedSecrets,
-) -> Result<String> {
+) -> Result<(String, Checkpoint)> {
     let stages = build_stages(cfg)?;
     let base_snapshot = stages
         .last()
         .context("base layout has no stages")?
         .snapshot
         .clone();
-    if !rebuild && Snapshot::open(&base_snapshot).await.is_ok() {
-        return Ok(base_snapshot);
+    if !rebuild && let Some(checkpoint) = open_stage_snapshot(&base_snapshot).await {
+        return Ok((base_snapshot, checkpoint));
     }
 
     ui.setting_up_base();
     if rebuild {
-        // SnapshotBuilder::force stages a complete replacement before promotion. Keep the
-        // current chain available so an interrupted rebuild cannot turn the
-        // next workspace into an accidental full builder.
         ui.rebuild(stages.len());
     }
 
-    let mut parent: Option<String> = None;
+    let mut parent: Option<Checkpoint> = None;
     for stage in &stages {
-        if !rebuild && Snapshot::open(&stage.snapshot).await.is_ok() {
+        if !rebuild && let Some(checkpoint) = open_stage_snapshot(&stage.snapshot).await {
             ui.layer_reused(&stage.id);
-            parent = Some(stage.snapshot.clone());
+            parent = Some(checkpoint);
             continue;
         }
-        build_layer(ui, cfg, stage, parent.as_deref(), secrets).await?;
-        parent = Some(stage.snapshot.clone());
+        let checkpoint = build_layer(ui, cfg, stage, parent.as_ref(), secrets).await?;
+        parent = Some(checkpoint);
     }
-    Ok(base_snapshot)
+    let checkpoint = parent.context("base layout produced no snapshot")?;
+    Ok((base_snapshot, checkpoint))
+}
+
+async fn open_stage_snapshot(name: &str) -> Option<Checkpoint> {
+    Snapshot::get(name).await.ok()?.head().await.ok()?
+}
+
+async fn remove_prior_snapshot(name: &str) -> Result<()> {
+    if let Ok(existing) = Snapshot::get(name).await {
+        existing
+            .remove()
+            .await
+            .with_context(|| format!("remove prior snapshot {name}"))?;
+    }
+    let _ = Checkpoint::remove_by_reference(name, true).await;
+    // Legacy pre-0.8 standalone snapshot directories contain snapshot.json at
+    // their root and are not indexed as groups; remove them so 0.8 capture can
+    // claim the group name cleanly.
+    if let Some(home) = dirs::home_dir() {
+        let legacy = home.join(".microsandbox/snapshots").join(name);
+        if legacy.join("snapshot.json").is_file() {
+            fs::remove_dir_all(&legacy)
+                .with_context(|| format!("remove legacy snapshot {}", legacy.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Value recorded on each session as `BASE_LAYOUT_LABEL`.
@@ -708,15 +729,13 @@ async fn ensure_base_snapshot(
 /// Live-applied settings are deliberately excluded: guest `env` and the IPv4
 /// preference are rewritten on every entry, and cpus/memory are enforced on
 /// resume, so they need no recreate.
-async fn base_layout_identity(
-    base_snapshot: &str,
+fn base_layout_identity(
+    base_snapshot: &(String, Checkpoint),
     cfg: &config::Config,
     secrets: &config::ResolvedSecrets,
-) -> Result<String> {
-    let snapshot = Snapshot::open(base_snapshot)
-        .await
-        .with_context(|| format!("open base snapshot {base_snapshot}"))?;
-    let mut identity = format!("{base_snapshot}@{}", snapshot.digest());
+) -> String {
+    let (name, checkpoint) = base_snapshot;
+    let mut identity = format!("{name}@{}", checkpoint.digest());
     if !cfg.network.ports.is_empty() {
         let ports: Vec<String> = cfg
             .network
@@ -727,9 +746,12 @@ async fn base_layout_identity(
         identity.push_str(";ports=");
         identity.push_str(&ports.join(","));
     }
+    if needs_private_dns(&config::effective_allow_hosts(cfg, secrets)) {
+        identity.push_str(";rebind=off");
+    }
     identity.push_str(";session=");
     identity.push_str(&session_config_digest(cfg, secrets));
-    Ok(identity)
+    identity
 }
 
 /// Rotate changed secret values into a reused session without recreating
@@ -760,7 +782,7 @@ async fn rotate_changed_secrets(
                 .value(value)
                 .placeholder(config::SECRET_PLACEHOLDER);
             for host in &hosts {
-                patch = patch.allow_host(host.clone());
+                patch = patch.allow(host.clone());
             }
             patch
         });
@@ -814,7 +836,7 @@ fn session_config_digest(cfg: &config::Config, secrets: &config::ResolvedSecrets
             ],
         );
     }
-    format!("{:x}", digest.finalize())
+    hex_encode(&digest.finalize())
 }
 
 /// Hash of live secret names + values, stored as a session label. A
@@ -829,16 +851,16 @@ fn secret_values_digest(secrets: &config::ResolvedSecrets) -> String {
         digest.update(secret.value.as_bytes());
         digest.update([0]);
     }
-    format!("{:x}", digest.finalize())
+    hex_encode(&digest.finalize())
 }
 
 async fn build_layer(
     ui: &Ui,
     cfg: &config::Config,
     stage: &BuildStage,
-    parent: Option<&str>,
+    parent: Option<&Checkpoint>,
     secrets: &config::ResolvedSecrets,
-) -> Result<()> {
+) -> Result<Checkpoint> {
     let sandbox_name = format!("wrap-build-{}", stage_slug(&stage.id));
     let mut live = ui.start_layer(&stage.id);
 
@@ -853,7 +875,7 @@ async fn build_layer(
         .replace()
         .network(|n| n.policy(NetworkPolicy::from_profiles([NetworkProfile::Public])));
     builder = if let Some(snapshot) = parent {
-        builder.from_snapshot(snapshot)
+        builder.override_snapshot_member(snapshot)
     } else {
         // The image stage only runs on first build or --rebuild; both normally
         // want the registry's current `latest`, not a stale local tag, which is
@@ -914,19 +936,21 @@ async fn build_layer(
     }
 
     live.phase("saving shared snapshot")?;
-    if let Err(err) = wait_with_live(&mut live, async {
-        Snapshot::builder(&stage.snapshot)
-            .from_sandbox(&sandbox_name)
-            .force()
-            .create()
+    let captured = match wait_with_live(&mut live, async {
+        remove_prior_snapshot(&stage.snapshot).await?;
+        sandbox
+            .snapshot(&stage.snapshot)
             .await
             .with_context(|| format!("snapshot layer {}", stage.id))
     })
     .await
     {
-        live.fail("snapshot failed");
-        return Err(err);
-    }
+        Ok(captured) => captured,
+        Err(err) => {
+            live.fail("snapshot failed");
+            return Err(err);
+        }
+    };
 
     let leftover = wait_with_live(&mut live, async {
         Sandbox::remove(&sandbox_name).await.map_err(Into::into)
@@ -937,7 +961,7 @@ async fn build_layer(
     if let Some(err) = leftover {
         ui.leftover(&sandbox_name, &err);
     }
-    Ok(())
+    Ok(captured.checkpoint)
 }
 
 async fn wait_with_live<T, F>(live: &mut Live, future: F) -> Result<T>
@@ -1389,7 +1413,7 @@ async fn open_or_create_session(
     cli: &Cli,
     cfg: &config::Config,
     resources: VmResources,
-    base_snapshot: &str,
+    base_snapshot: &Checkpoint,
     base_layout: &str,
     name: &str,
     cwd: &Path,
@@ -1403,7 +1427,11 @@ async fn open_or_create_session(
         live.phase("replacing vm")?;
         CrossingKind::Reset
     } else if let Ok(existing) = Sandbox::get(name).await {
-        let labels = &existing.config()?.spec.labels;
+        let config = existing.config().await?;
+        let labels = &config
+            .local_spec()
+            .context("read local sandbox spec")?
+            .labels;
         let current_base = labels.get(BASE_LAYOUT_LABEL).cloned();
         let current_values = labels.get(SECRET_VALUES_LABEL).cloned();
         if current_base.as_deref() != Some(base_layout) {
@@ -1456,11 +1484,14 @@ async fn open_or_create_session(
     Ok((sandbox, kind))
 }
 
-async fn enforce_session_resources(
-    existing: SandboxHandle,
-    desired: VmResources,
-) -> Result<SandboxHandle> {
-    let current = existing.config()?.spec.resources;
+async fn enforce_session_resources(existing: Sandbox, desired: VmResources) -> Result<Sandbox> {
+    let current = existing
+        .config()
+        .await?
+        .local_spec()
+        .context("read local sandbox spec")?
+        .resources
+        .clone();
     if current.cpus == desired.cpus
         && current.max_cpus == desired.cpus
         && current.memory_mib == desired.memory
@@ -1474,8 +1505,8 @@ async fn enforce_session_resources(
         .modify()
         .cpus(desired.cpus)
         .max_cpus(desired.cpus)
-        .memory_mib(desired.memory)
-        .max_memory_mib(desired.memory_max)
+        .memory(desired.memory)
+        .max_memory(desired.memory_max)
         .restart()
         .apply()
         .await
@@ -1496,28 +1527,28 @@ enum Resume {
     Detached,
 }
 
-async fn resume_session(existing: SandboxHandle, mode: Resume) -> Result<Sandbox> {
-    let existing = match existing.status_snapshot() {
+async fn resume_session(existing: Sandbox, mode: Resume) -> Result<Sandbox> {
+    let status = existing.status().await.context("read sandbox status")?;
+    let status = match status {
         // wrap requests a graceful stop and returns without waiting, so a
         // follow-up invocation within a few seconds finds the previous VM
         // still draining. Connecting to it yields a half-dead agent ("reader
         // closed before response"); wait for it to settle and start fresh.
         SandboxStatus::Draining => tokio::time::timeout(DRAIN_GRACE, async {
             let _ = existing.wait_until_stopped().await;
-            existing.refresh().await
+            existing.status().await
         })
         .await
         .context("previous session did not finish shutting down")?
         .context("refresh draining sandbox")?,
-        _ => existing,
+        other => other,
     };
-    match (existing.status_snapshot(), mode) {
-        (SandboxStatus::Running | SandboxStatus::Paused, _) => {
-            existing.connect().await.context("connect existing sandbox")
-        }
-        (_, Resume::Attached) => existing.start().await.context("start existing sandbox"),
-        (_, Resume::Detached) => existing
-            .start_detached()
+    match (status, mode) {
+        (SandboxStatus::Running | SandboxStatus::Paused, _) => Ok(existing),
+        (_, Resume::Attached) => Sandbox::start(existing.name())
+            .await
+            .context("start existing sandbox"),
+        (_, Resume::Detached) => Sandbox::start_detached(existing.name())
             .await
             .context("start existing sandbox (detached)"),
     }
@@ -1526,7 +1557,7 @@ async fn resume_session(existing: SandboxHandle, mode: Resume) -> Result<Sandbox
 async fn create_session(
     cfg: &config::Config,
     resources: VmResources,
-    base_snapshot: &str,
+    base_snapshot: &Checkpoint,
     base_layout: &str,
     name: &str,
     cwd: &Path,
@@ -1538,11 +1569,12 @@ async fn create_session(
     let guest_host = workspace_base(cwd);
     let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
     let policy = session_policy(cfg, secrets)?;
+    let rebind_protection = !needs_private_dns(&config::effective_allow_hosts(cfg, secrets));
     let identity = host_identity(cwd)?;
     let user = guest_user(identity);
 
     let mut builder = Sandbox::builder(name)
-        .from_snapshot(base_snapshot)
+        .override_snapshot_member(base_snapshot)
         // Debug runtime diagnostics persist the network policy denials
         // (`wrap log` reads them); without this only info and above reach
         // the session logs.
@@ -1569,7 +1601,10 @@ async fn create_session(
             v.bind(cwd.to_path_buf())
                 .stat_virtualization(StatVirtualization::Off)
         })
-        .network(|n| n.policy(policy));
+        .network(|n| {
+            n.policy(policy)
+                .dns(|d| d.rebind_protection(rebind_protection))
+        });
     let localtime = Path::new("/etc/localtime");
     if localtime.exists() {
         builder = builder.volume("/etc/localtime", |v| v.bind(localtime).readonly());
@@ -1658,17 +1693,13 @@ fn apply_secrets(
                 .value(value)
                 .placeholder(config::SECRET_PLACEHOLDER);
             for host in &hosts {
-                s = if host.contains('*') {
-                    s.allow_host_pattern(host)
-                } else {
-                    s.allow_host(host)
-                };
+                s = s.allow(host);
             }
             if !headers.is_empty() {
                 // Declared headers ride header injection as placeholder
                 // substitution; per-tool config (e.g. git's http.extraheader,
                 // written at session entry) makes guest tools send them.
-                s = s.inject_headers(true);
+                s = s.substitute_in_headers(true);
             }
             s
         });
@@ -1713,6 +1744,7 @@ fn session_policy(
                 .deny_domain_suffixes(deny_suffixes)
         })
         .egress(|e| e.udp().tcp().port(53).allow_host())
+        .egress(|e| e.deny_loopback().deny_link_local().deny_meta().deny_host())
         .egress(|e| {
             e.tcp()
                 .ports([80, 443])
@@ -1721,6 +1753,63 @@ fn session_policy(
         })
         .build()
         .map_err(Into::into)
+}
+
+/// Tailscale (`.ts.net`, CGNAT `100.64.0.0/10`, ULA `fc00::/7`) and RFC1918
+/// hosts explicitly listed in the effective egress allowlist need private DNS
+/// answers to pass through microsandbox's DNS interceptor so domain-to-IP
+/// pinning can bind them. Loopback, link-local, metadata, and host egress stay
+/// denied by `session_policy`.
+fn needs_private_dns(hosts: &[String]) -> bool {
+    hosts.iter().any(|raw| {
+        let host = raw.trim();
+        let domain = host
+            .strip_prefix("*.")
+            .or_else(|| host.strip_prefix('.'))
+            .unwrap_or(host)
+            .trim_end_matches('.');
+        if domain.is_empty() {
+            return false;
+        }
+        if domain == "ts.net"
+            || domain.ends_with(".ts.net")
+            || domain.ends_with(".local")
+            || domain.ends_with(".internal")
+            || domain.ends_with(".home.arpa")
+        {
+            return true;
+        }
+        if host.starts_with('.') || host.starts_with("*.") {
+            return false;
+        }
+        std::net::ToSocketAddrs::to_socket_addrs(&(domain, 443))
+            .ok()
+            .into_iter()
+            .flatten()
+            .any(|addr| is_private_ip(addr.ip()))
+    })
+}
+
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 10
+                || (a == 172 && (b & 0xf0) == 16)
+                || (a == 192 && b == 168)
+                || (a == 100 && (b & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn classify_hosts(hosts: &[String]) -> (Vec<String>, Vec<String>) {
@@ -2018,6 +2107,22 @@ mod tests {
     }
 
     #[test]
+    fn detects_private_dns_hosts() {
+        assert!(needs_private_dns(&["llm.tail1234.ts.net".into()]));
+        assert!(needs_private_dns(&[".ts.net".into()]));
+        assert!(needs_private_dns(&["api.internal".into()]));
+        assert!(!needs_private_dns(&[
+            ".github.com".into(),
+            ".jdx.dev".into()
+        ]));
+        assert!(is_private_ip("100.64.1.2".parse().unwrap()));
+        assert!(is_private_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(is_private_ip("192.168.1.10".parse().unwrap()));
+        assert!(!is_private_ip("140.82.112.4".parse().unwrap()));
+        assert!(!is_private_ip("127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
     fn deny_overwrites_allow_for_covered_subdomain() {
         let cfg: config::Config =
             serde_yaml::from_str("network:\n  allow: [.github.com]\n  deny: [gist.github.com]\n")
@@ -2116,8 +2221,8 @@ mod tests {
             "{}printf '%s' \"${{GITHUB_TOKEN:-unset}}\"",
             mise_github_auth_snippet()
         );
-        let mut command = std::process::Command::new("sh");
-        command.arg("-c").arg(&probe).env_clear();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(&probe).env_clear().env("PATH", "");
         match gh_token {
             Some(value) => {
                 command.env("GH_TOKEN", value);
@@ -2168,10 +2273,11 @@ mod tests {
             "set -eu\n{}printf '%s' \"${{GITHUB_TOKEN:-unset}}\"",
             mise_github_auth_snippet()
         );
-        let output = std::process::Command::new("sh")
+        let output = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(&probe)
             .env_clear()
+            .env("PATH", "")
             .output()
             .expect("run snippet under sh -eu");
         assert!(

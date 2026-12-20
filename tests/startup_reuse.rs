@@ -37,12 +37,14 @@ async fn fresh_workspaces_reuse_shared_snapshot_and_clean_up() {
         let handle = Sandbox::get(&sandbox_names[runs.len() - 1])
             .await
             .expect("sandbox remains observable after wrap returns");
-        status_at_return.push(handle.status_snapshot());
+        status_at_return.push(handle.status().await.expect("read sandbox status"));
         // Label form: `<snapshot name>@<snapshot content digest>[;ports=...]`.
         let label = handle
             .config()
+            .await
             .expect("read sandbox config")
-            .spec
+            .local_spec()
+            .expect("read local sandbox spec")
             .labels
             .get(BASE_LAYOUT_LABEL)
             .expect("sandbox records its base layout")
@@ -54,9 +56,13 @@ async fn fresh_workspaces_reuse_shared_snapshot_and_clean_up() {
                 (name.to_owned(), digest.to_owned())
             })
             .expect("base layout label carries the snapshot digest");
-        let digest = Snapshot::open(&snapshot_name)
+        let digest = Snapshot::get(&snapshot_name)
             .await
-            .expect("base layout snapshot remains readable")
+            .expect("base layout snapshot group remains readable")
+            .head()
+            .await
+            .expect("read base layout snapshot head")
+            .expect("base layout snapshot has a head checkpoint")
             .digest()
             .to_owned();
         assert_eq!(labeled_digest, digest);
@@ -72,8 +78,14 @@ async fn fresh_workspaces_reuse_shared_snapshot_and_clean_up() {
     let mut shutdown_latency = Vec::with_capacity(sandbox_names.len());
     for name in &sandbox_names {
         let handle = Sandbox::get(name).await.expect("inspect created sandbox");
-        let config = handle.config().expect("read sandbox config");
-        boot_memory.push(config.spec.resources.memory_mib);
+        let config = handle.config().await.expect("read sandbox config");
+        boot_memory.push(
+            config
+                .local_spec()
+                .expect("read local sandbox spec")
+                .resources
+                .memory_mib,
+        );
         shutdown_latency.push(
             wait_until_stopped(name)
                 .await
@@ -128,10 +140,10 @@ async fn fresh_workspaces_reuse_shared_snapshot_and_clean_up() {
 async fn wait_until_stopped(name: &str) -> Result<Duration, SandboxStatus> {
     let started = Instant::now();
     loop {
-        let status = Sandbox::get(name)
-            .await
-            .map(|sandbox| sandbox.status_snapshot())
-            .unwrap_or(SandboxStatus::Crashed);
+        let status = match Sandbox::get(name).await {
+            Ok(sandbox) => sandbox.status().await.unwrap_or(SandboxStatus::Crashed),
+            Err(_) => SandboxStatus::Crashed,
+        };
         if matches!(status, SandboxStatus::Stopped | SandboxStatus::Crashed) {
             return Ok(started.elapsed());
         }
