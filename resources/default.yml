@@ -5,7 +5,7 @@
 #   embedded defaults → ~/.config/wrap/config.yml (first run writes every
 #   default here commented out, so the file documents without changing)
 #   → ~/.config/wrap/config.d/*.yml (lexical order; your own drop-ins)
-#   → WRAPFILE in the workspace → --config PATH / $WRAP_CONFIG.
+#   → folders/<name>-<hash>.yml → --config PATH / $WRAP_CONFIG.
 #
 # Merge rules: mappings merge recursively; `agents`, `secrets`, and `layers`
 # merge by `name`, `env`, and `id`. `network.allow` and `network.deny` merge

@@ -17,7 +17,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use microsandbox::{
-    Checkpoint, ExecEvent, LogLevel, NetworkPolicy, NetworkProfile, Sandbox, Snapshot,
+    Checkpoint, ExecEvent, LogLevel, NetworkPolicy, NetworkProfile, Sandbox, SecretSource,
+    Snapshot,
     logs::{LogOptions, LogSource},
     sandbox::{PullPolicy, SandboxStatus, StatVirtualization},
     size::SizeExt,
@@ -102,8 +103,8 @@ struct Cli {
     #[arg(long)]
     memory: Option<u32>,
 
-    /// Explicit config overlay. Beats the user config and the workspace
-    /// `WRAPFILE`. Also read from `$WRAP_CONFIG` when unset here.
+    /// Explicit config overlay. Beats the user config and this folder's
+    /// config. Also read from `$WRAP_CONFIG` when unset here.
     #[arg(long)]
     config: Option<std::path::PathBuf>,
 
@@ -123,22 +124,22 @@ struct Cli {
 
 #[derive(clap::Subcommand, Debug)]
 enum Subcommand {
-    /// Write a workspace-local `WRAPFILE` and exit without
+    /// Write a config for this folder, kept outside it, and exit without
     /// booting a VM. (Use `wrap -- init` to run `init` inside the guest.)
     Init,
     /// Allow a host through egress and exit without booting a VM. Writes
-    /// the local `WRAPFILE`, or the global config with `--global`.
+    /// this folder's config, or the global config with `--global`.
     /// Takes effect on next entry (the session recreates automatically).
     Allow {
         /// Host to allow: exact, `.suffix`, or `*.wildcard`.
         host: String,
-        /// Write `~/.config/wrap/config.yml` instead of the workspace file.
+        /// Write `~/.config/wrap/config.yml` instead of this folder's config.
         #[arg(short, long)]
         global: bool,
     },
     /// Print the fully merged config as YAML and exit without booting a
-    /// VM. Includes every overlay (`config.yml`, `config.d`, `WRAPFILE`,
-    /// `--config PATH` / `$WRAP_CONFIG`). Secret sources stay as written;
+    /// VM. Includes every overlay (`config.yml`, `config.d`, this folder's
+    /// config, `--config PATH` / `$WRAP_CONFIG`). Secret sources stay as written;
     /// resolved values never appear. (Use `wrap -- config` to run `config`
     /// inside the guest.)
     Config,
@@ -162,9 +163,8 @@ struct VmResources {
     memory_max: u32,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    match start() {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
             Ui::stderr().fatal(&format!("{err:#}"));
@@ -173,31 +173,133 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<u8> {
+/// What entering or reaching a VM needs from the host, gathered before the
+/// async runtime starts.
+struct Entry {
+    cwd: PathBuf,
+    loaded: config::Loaded,
+    secrets: config::ResolvedSecrets,
+}
+
+fn start() -> Result<u8> {
     let cli = Cli::parse();
+    let entry = prepare(&cli)?;
+    if let Some(entry) = &entry {
+        // SAFETY: no other thread exists yet; the runtime starts below.
+        unsafe { export_secrets(&entry.secrets) };
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("start async runtime")?
+        .block_on(run(cli, entry))
+}
+
+fn workspace_dir(cli: &Cli) -> Result<PathBuf> {
+    match &cli.target {
+        Some(path) => path
+            .canonicalize()
+            .with_context(|| format!("realpath {}", path.display())),
+        None => std::env::current_dir().context("current directory"),
+    }
+}
+
+fn explicit_config(cli: &Cli) -> Option<PathBuf> {
+    cli.config
+        .clone()
+        .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from))
+}
+
+/// Load config and resolve secrets for the runs that may start a VM.
+fn prepare(cli: &Cli) -> Result<Option<Entry>> {
+    if cli.skill || cli.subcommand.is_some() {
+        return Ok(None);
+    }
+    let cwd = workspace_dir(cli)?;
+    let explicit = explicit_config(cli);
+    if fast_method(cli.rebuild, cli.reset, &cli.command).is_some() {
+        // A method only needs secrets if it has to start a stopped VM, so
+        // nothing here is fatal: msb names whatever it finds missing.
+        let entry = config::load_full(&cwd, explicit.as_deref())
+            .ok()
+            .and_then(|loaded| {
+                let mut lenient = loaded.config.clone();
+                for secret in &mut lenient.secrets {
+                    secret.optional = true;
+                }
+                let secrets = config::resolve_secrets(&lenient).ok()?;
+                Some(Entry {
+                    cwd,
+                    loaded,
+                    secrets,
+                })
+            });
+        return Ok(entry);
+    }
+    let loaded = config::load_full(&cwd, explicit.as_deref())?;
+    reject_bare_unknown_command(cli, &loaded.config)?;
+    let secrets = config::resolve_secrets(&loaded.config)?;
+    Ok(Some(Entry {
+        cwd,
+        loaded,
+        secrets,
+    }))
+}
+
+/// The host variable msb reads one secret's value from.
+fn secret_source_var(env: &str) -> String {
+    format!("WRAP_SECRET_{env}")
+}
+
+fn secret_source(env: &str) -> SecretSource {
+    SecretSource::Env {
+        var: secret_source_var(env),
+    }
+}
+
+/// msb reads each secret from this process's environment when it starts a VM
+/// and saves only the variable's name, so no value reaches a keyring or disk,
+/// and hosts without a keyring work.
+///
+/// # Safety
+///
+/// No other thread may be running: this changes the process environment.
+unsafe fn export_secrets(secrets: &config::ResolvedSecrets) {
+    for secret in &secrets.found {
+        unsafe { std::env::set_var(secret_source_var(&secret.env), &secret.value) };
+    }
+}
+
+async fn run(cli: Cli, entry: Option<Entry>) -> Result<u8> {
     if cli.skill {
         print!("{}", include_str!("skill.md"));
         return Ok(0);
     }
 
-    let cwd = match &cli.target {
-        Some(path) => path
-            .canonicalize()
-            .with_context(|| format!("realpath {}", path.display()))?,
-        None => std::env::current_dir().context("current directory")?,
+    let cwd = match &entry {
+        Some(entry) => entry.cwd.clone(),
+        None => workspace_dir(&cli)?,
     };
 
+    if cwd
+        .join(config::LEGACY_OVERLAY_FILE)
+        .symlink_metadata()
+        .is_ok()
+    {
+        Ui::stderr().warn(
+            "ignoring WRAPFILE in this folder: the VM can write it. \
+             `wrap init` creates a config outside the folder; move what you trust there.",
+        );
+    }
+
     if matches!(cli.subcommand, Some(Subcommand::Init)) {
-        let path = config::init_workspace(&cwd)?;
+        let path = config::init_workspace(&config::config_path(), &cwd)?;
         println!("wrote {}", path.display());
         return Ok(0);
     }
 
     if matches!(cli.subcommand, Some(Subcommand::Config)) {
-        let explicit = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from));
+        let explicit = explicit_config(&cli);
         let loaded = config::load_full(&cwd, explicit.as_deref())?;
         print!("{}", config::to_yaml(&loaded.config)?);
         return Ok(0);
@@ -211,11 +313,11 @@ async fn run() -> Result<u8> {
             config::ensure_config_dir(&path)?;
             path
         } else {
-            let local = cwd.join(config::LOCAL_OVERLAY_FILE);
-            if !local.is_file() {
-                config::init_workspace(&cwd)?;
+            let user = config::config_path();
+            match config::folder_config_path(&user, &cwd).filter(|path| path.is_file()) {
+                Some(path) => path,
+                None => config::init_workspace(&user, &cwd)?,
             }
-            local
         };
         match config::allow_host_in_file(&path, host)? {
             config::AllowOutcome::Added => {
@@ -230,10 +332,7 @@ async fn run() -> Result<u8> {
     }
 
     if let Some(Subcommand::Log { tail, follow }) = &cli.subcommand {
-        let explicit = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from));
+        let explicit = explicit_config(&cli);
         return run_log(&cwd, explicit.as_deref(), *tail, *follow).await;
     }
 
@@ -242,21 +341,17 @@ async fn run() -> Result<u8> {
         return methods::run_method(&sandbox, method).await;
     }
 
-    let explicit = cli
-        .config
-        .clone()
-        .or_else(|| std::env::var("WRAP_CONFIG").ok().map(PathBuf::from));
-    let loaded = config::load_full(&cwd, explicit.as_deref())?;
+    let Entry {
+        loaded, secrets, ..
+    } = entry.context("no config loaded")?;
     let mut cfg = loaded.config;
     // One-entry override: flip the in-memory flag so the session digest,
     // policy, and exposure report all follow, without writing any file.
     if cli.network_allow_everything {
         cfg.network.allow_everything = true;
     }
-    reject_bare_unknown_command(&cli, &cfg)?;
     let ui = Ui::stderr();
     let host_home = dirs::home_dir().context("home directory")?;
-    let secrets = config::resolve_secrets(&cfg)?;
     let host_copies = config::resolve_host_copies(&cfg, &host_home)?;
     let resources = vm_resources(&cli, &cfg)?;
 
@@ -310,7 +405,9 @@ async fn connect_existing(cwd: &Path) -> Result<Sandbox> {
     // Methods are short-lived processes that never request a stop; the VM
     // must outlive them or the next method finds a ghost "running" row whose
     // process died with us.
-    resume_session(existing, Resume::Detached).await
+    resume_session(existing, Resume::Detached)
+        .await
+        .context("could not start the VM; `wrap` once in that folder refreshes its secrets")
 }
 
 fn fast_method(rebuild: bool, reset: bool, command: &[String]) -> Option<methods::Method> {
@@ -774,12 +871,12 @@ async fn rotate_changed_secrets(
     let mut modification = sandbox.modify();
     for secret in &secrets.found {
         let env = secret.env.clone();
-        let value = secret.value.clone();
+        let source = secret_source(&secret.env);
         let hosts = secret.hosts.clone();
         modification = modification.secret(|mut patch| {
             patch = patch
                 .env(env)
-                .value(value)
+                .source(source)
                 .placeholder(config::SECRET_PLACEHOLDER);
             for host in &hosts {
                 patch = patch.allow(host.clone());
@@ -845,6 +942,9 @@ fn session_config_digest(cfg: &config::Config, secrets: &config::ResolvedSecrets
 /// appear as hash material, never as label text.
 fn secret_values_digest(secrets: &config::ResolvedSecrets) -> String {
     let mut digest = Sha256::new();
+    // Changes the digest for VMs that still hold keyring references, so their
+    // next entry moves them to environment references.
+    digest.update(b"env-source\0");
     for secret in &secrets.found {
         digest.update(secret.env.as_bytes());
         digest.update([0]);
@@ -1682,7 +1782,7 @@ fn apply_secrets(
 ) -> microsandbox::sandbox::SandboxBuilder {
     for secret in &secrets.found {
         let env = secret.env.clone();
-        let value = secret.value.clone();
+        let source = secret_source(&secret.env);
         let headers = secret.headers.clone();
         let hosts = secret.hosts.clone();
         builder = builder.secret(|mut s| {
@@ -1690,7 +1790,7 @@ fn apply_secrets(
             // substitutes the real value on matching traffic.
             s = s
                 .env(env)
-                .value(value)
+                .source(source)
                 .placeholder(config::SECRET_PLACEHOLDER);
             for host in &hosts {
                 s = s.allow(host);

@@ -180,7 +180,7 @@ You can add or remove allowed hosts in the wrap configuration. A project does no
 
 Host secrets are not mounted into `~/workspace`, copied into the image, or exposed through an always-on host proxy such as an iron-proxy. When explicitly configured, a credential is granted only to the named hosts and appears to guest processes as a scoped pseudo-token. The VM cannot use that credential for arbitrary destinations.
 
-For example, the default GitHub credential is available only for GitHub hosts. Every build stage and session shell first tries `gh auth token` for a real token and otherwise aliases the live `GH_TOKEN` stand-in to `GITHUB_TOKEN`, so tool installers such as mise authenticate their GitHub API calls instead of hitting anonymous rate limits (header injection substitutes the real value on matching egress). On entry, wrap prints the merge stack (embedded defaults, `config.yml`, `config.d/*.yml`, `WRAPFILE`, `--config`) and a compact exposure report: `network-access: deny` (green) or `allow` (red), reachable hosts with shared credentials grouped on one line and declared headers indented beneath, `deny: everything else`, plus ports, copies, and env when present — without ever printing secret values.
+For example, the default GitHub credential is available only for GitHub hosts. Every build stage and session shell first tries `gh auth token` for a real token and otherwise aliases the live `GH_TOKEN` stand-in to `GITHUB_TOKEN`, so tool installers such as mise authenticate their GitHub API calls instead of hitting anonymous rate limits (header injection substitutes the real value on matching egress). On entry, wrap prints the merge stack (embedded defaults, `config.yml`, `config.d/*.yml`, the folder's config, `--config`) and a compact exposure report: `network-access: deny` (green) or `allow` (red), reachable hosts with shared credentials grouped on one line and declared headers indented beneath, `deny: everything else`, plus ports, copies, and env when present — without ever printing secret values.
 
 ## Configuration
 
@@ -191,7 +191,7 @@ The built-in defaults live in the release. On first run wrap writes `~/.config/w
 ~/.config/wrap/config.d/*.yml   # personal drop-ins, lexical order
 ```
 
-Precedence is embedded defaults, then the user config, then `~/.config/wrap/config.d/*.yml` drop-ins in lexical order, then `WRAPFILE` in the workspace, then `--config PATH` / `$WRAP_CONFIG`. `wrap config` prints that fully merged result as YAML without booting a VM.
+Precedence is embedded defaults, then the user config, then `~/.config/wrap/config.d/*.yml` drop-ins in lexical order, then the folder's config in `~/.config/wrap/folders/`, then `--config PATH` / `$WRAP_CONFIG`. `wrap config` prints that fully merged result as YAML without booting a VM.
 
 Keep personal overrides in `config.d/` (`10-shopify.yml`, `20-network.yml`, …) and `config.yml` close to its commented template. For example:
 
@@ -229,7 +229,7 @@ msb load --input /tmp/wrap-arm64.tar
 Use the configuration above to select it. The published base and desktop images
 remain amd64-only; `Containerfile.desktop` is not covered by the ARM variant.
 
-A workspace-local layer comes from `wrap init`, which writes a starter `WRAPFILE` in the current workspace and exits without booting a VM:
+A per-folder layer comes from `wrap init`, which writes a starter `~/.config/wrap/folders/<name>-<hash>.yml` for the current folder, prints its path, and exits without booting a VM. It lives outside the folder so the VM can neither read nor change it. A `WRAPFILE` in the folder itself is ignored:
 
 ```bash
 cd ~/src/my-project
@@ -248,7 +248,7 @@ secrets:
       api.example.com: {allow: true}
 ```
 
-A source is `$(command)`, `$HOST_VAR`, `file:/path`, or a literal. Only live (resolved) secret hosts fold into the network allowlist automatically — a skipped optional secret whitelists nothing; `network.deny` still wins. Missing variables, failed commands, and empty command results stop setup before VM work begins, unless the secret is marked `optional: true` — the shipped OpenRouter/OpenAI/Anthropic passthroughs are optional and skip quietly when their host variable is absent.
+A source is `$(command)`, `$HOST_VAR`, `file:/path`, or a literal. A `$(command)` runs from wrap's config directory, not from the folder you share with the VM. Secret values are never saved: wrap resolves them on each start and hands them to microsandbox in its own environment, so no OS keyring is needed. To use [secretspec](https://secretspec.dev), keep its manifest next to your wrap config (`~/.config/wrap/secretspec.toml`) and make `$(secretspec get GH_TOKEN)` the source. Only live (resolved) secret hosts fold into the network allowlist automatically — a skipped optional secret whitelists nothing; `network.deny` still wins. Missing variables, failed commands, and empty command results stop setup before VM work begins, unless the secret is marked `optional: true` — the shipped OpenRouter/OpenAI/Anthropic passthroughs are optional and skip quietly when their host variable is absent.
 
 ## Good uses
 
@@ -267,8 +267,8 @@ wrap --rebuild     # rebuild the shared base layers
 wrap --cpus 8      # override project VM CPUs
 wrap --memory 8192 # set the project VM memory ceiling in MiB
 wrap -c DIR ...    # target an existing VM for a method call
-wrap init          # write WRAPFILE here; exits without booting a VM
-wrap allow HOST    # append HOST to network.allow in WRAPFILE (-g for global)
+wrap init          # write a config for this folder; exits without booting a VM
+wrap allow HOST    # append HOST to network.allow in that config (-g for global)
 wrap log           # denied egress requests from this session's logs (--tail N, --follow)
 wrap config        # print the fully merged config as YAML (no VM)
 wrap --network-allow-everything -- CMD  # open egress for this entry only

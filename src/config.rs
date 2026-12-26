@@ -9,11 +9,16 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const DEFAULT_YAML: &str = include_str!("../resources/default.yml");
 
-/// Workspace-local overlay, merged over the global user config.
-pub const LOCAL_OVERLAY_FILE: &str = "WRAPFILE";
+/// Former workspace-local overlay. The workspace is writable from inside the
+/// VM, so wrap never reads or writes this file; see [`folder_config_path`].
+pub const LEGACY_OVERLAY_FILE: &str = "WRAPFILE";
+
+/// Directory of per-folder overlays, next to the user config.
+const FOLDERS_DIR: &str = "folders";
 
 /// Guest-visible stand-in for every secret value. The guest env var always
 /// holds exactly this — never the real value — and microsandbox substitutes
@@ -23,8 +28,8 @@ pub const SECRET_PLACEHOLDER: &str = "NOT-AN-ACTUAL-KEY";
 /// Starter content written by `wrap init`. All comments, so it parses as an
 /// empty overlay until the user uncomments something.
 const LOCAL_TEMPLATE: &str = r#"# See https://github.com/tobi/wrap for schema and docs.
-# Workspace-local wrap overrides (WRAPFILE).
-# Merged over ~/.config/wrap/config.yml and its config.d/*.yml drop-ins
+# Wrap overrides for one folder. Kept outside that folder, so the VM can
+# neither read nor change it. Merged over ~/.config/wrap/config.yml and its config.d/*.yml drop-ins
 # using the same schema and merge rules. This file was written by
 # `wrap init` and currently changes nothing; uncomment what you need.
 
@@ -173,13 +178,53 @@ fn insert_allow_entry(text: &str, host: &str) -> String {
     out
 }
 
-/// `wrap init`: write the workspace-local overlay and exit. Refuses to
-/// overwrite an existing file. Never touches a sandbox.
-pub fn init_workspace(workspace: &Path) -> Result<PathBuf> {
-    let path = workspace.join(LOCAL_OVERLAY_FILE);
+/// The overlay for one folder:
+/// `<config-dir>/folders/<name>-<digest of the path>.yml`. `None` when that
+/// would lie inside the folder itself (wrap run in `~`, say), where the VM
+/// could write it.
+pub fn folder_config_path(user: &Path, workspace: &Path) -> Option<PathBuf> {
+    let workspace = resolve_existing(workspace);
+    let name: String = workspace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("root")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(40)
+        .collect();
+    let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
+    let digest: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let path = user
+        .parent()?
+        .join(FOLDERS_DIR)
+        .join(format!("{name}-{digest}.yml"));
+    (!resolve_existing(&path).starts_with(&workspace)).then_some(path)
+}
+
+/// Canonicalize the part of `path` that exists and keep the rest as written,
+/// so symlinked config directories compare by where they really are.
+fn resolve_existing(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let (Ok(real), Ok(rest)) = (ancestor.canonicalize(), path.strip_prefix(ancestor)) {
+            return real.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// `wrap init`: write this folder's overlay and exit. Refuses to overwrite an
+/// existing file. Never touches a sandbox.
+pub fn init_workspace(user: &Path, workspace: &Path) -> Result<PathBuf> {
+    let path = folder_config_path(user, workspace).with_context(|| {
+        format!(
+            "{} contains wrap's config directory; a config for it would be writable from the VM",
+            workspace.display()
+        )
+    })?;
     if path.exists() {
         bail!("{} already exists; edit it instead", path.display());
     }
+    ensure_config_dir(&path)?;
     fs::write(&path, LOCAL_TEMPLATE).with_context(|| format!("write {}", path.display()))?;
     Ok(path)
 }
@@ -472,7 +517,7 @@ fn commented_default_template() -> String {
          #\n\
          # Precedence (later wins):\n\
          #   embedded defaults → this file → config.d/*.yml\n\
-         #   → WRAPFILE in the workspace → --config PATH / $WRAP_CONFIG.\n",
+         #   → folders/<name>-<hash>.yml → --config PATH / $WRAP_CONFIG.\n",
     );
     for line in DEFAULT_YAML.lines() {
         let trimmed = line.trim_start();
@@ -569,7 +614,8 @@ pub struct Loaded {
 ///
 /// embedded defaults → user config (created on first run) →
 /// `<config-dir>/config.d/*.yml` (lexical order) →
-/// `<workspace>/WRAPFILE` → explicit `--config`/`WRAP_CONFIG` path.
+/// the folder's overlay ([`folder_config_path`]) → explicit
+/// `--config`/`WRAP_CONFIG` path.
 pub fn load_full(workspace: &Path, explicit: Option<&Path>) -> Result<Loaded> {
     load_from_paths(&config_path(), workspace, explicit)
 }
@@ -587,8 +633,7 @@ fn load_from_paths(user: &Path, workspace: &Path, explicit: Option<&Path>) -> Re
         overlays.push(text);
         sources.push(ConfigSource::File(path));
     }
-    let local = workspace.join(LOCAL_OVERLAY_FILE);
-    if local.is_file() {
+    if let Some(local) = folder_config_path(user, workspace).filter(|path| path.is_file()) {
         overlays
             .push(fs::read_to_string(&local).with_context(|| format!("read {}", local.display()))?);
         sources.push(ConfigSource::File(local));
@@ -955,6 +1000,15 @@ pub fn resolve_host_copies(cfg: &Config, home: &Path) -> Result<Vec<ResolvedHost
     Ok(copies)
 }
 
+/// Where `$(command)` sources run: wrap's config directory, never the folder
+/// shared with the VM, which could plant a `secretspec.toml`, `.env`, or tool
+/// version file for the command to pick up.
+fn host_command_dir(user: &Path) -> &Path {
+    user.parent()
+        .filter(|dir| dir.is_dir())
+        .unwrap_or(Path::new("/"))
+}
+
 fn resolve_host_value(raw: &str) -> Result<String> {
     if let Some(command) = raw.strip_prefix("$(") {
         let Some(command) = command.strip_suffix(')') else {
@@ -965,6 +1019,7 @@ fn resolve_host_value(raw: &str) -> Result<String> {
         }
         let output = Command::new("/bin/sh")
             .args(["-c", command])
+            .current_dir(host_command_dir(&config_path()))
             .output()
             .with_context(|| format!("run host command {command:?}"))?;
         if !output.status.success() {
@@ -1383,9 +1438,10 @@ mod tests {
         let user = dir.join("user.yml");
         let workspace = dir.join("ws");
         fs::create_dir_all(&workspace).unwrap();
+        ensure_config_dir(&folder_config_path(&user, &workspace).unwrap()).unwrap();
         fs::write(&user, "sandbox:\n  image: user-image\n").unwrap();
         fs::write(
-            workspace.join(LOCAL_OVERLAY_FILE),
+            folder_config_path(&user, &workspace).unwrap(),
             "sandbox:\n  image: workspace-image\n",
         )
         .unwrap();
@@ -1402,7 +1458,7 @@ mod tests {
             [
                 ConfigSource::Embedded,
                 ConfigSource::File(user.clone()),
-                ConfigSource::File(workspace.join(LOCAL_OVERLAY_FILE)),
+                ConfigSource::File(folder_config_path(&user, &workspace).unwrap()),
                 ConfigSource::File(explicit.clone()),
             ]
         );
@@ -1417,11 +1473,56 @@ mod tests {
     }
 
     #[test]
+    fn workspace_wrapfile_is_never_read_or_written() {
+        let dir = test_dir("legacy");
+        let user = dir.join("config/config.yml");
+        let workspace = dir.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        // What a guest could leave behind.
+        let planted = "network:\n  allow_everything: true\n";
+        fs::write(workspace.join(LEGACY_OVERLAY_FILE), planted).unwrap();
+        let loaded = load_from_paths(&user, &workspace, None).unwrap();
+        assert!(!loaded.config.network.allow_everything);
+        assert_eq!(loaded.sources.len(), 2);
+
+        let path = init_workspace(&user, &workspace).unwrap();
+        assert!(!path.starts_with(&workspace));
+        assert_eq!(
+            fs::read_to_string(workspace.join(LEGACY_OVERLAY_FILE)).unwrap(),
+            planted
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn host_commands_run_outside_the_workspace() {
+        let ran_in = resolve_host_value("$(pwd -P)").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_ne!(Path::new(&ran_in), cwd.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn no_folder_config_when_the_vm_could_write_it() {
+        let dir = test_dir("inside");
+        let user = dir.join("config/config.yml");
+        fs::create_dir_all(dir.join("config")).unwrap();
+        assert_eq!(folder_config_path(&user, &dir), None);
+        assert!(init_workspace(&user, &dir).is_err());
+        // Also when the config directory is reached through a symlink.
+        let link = test_dir("inside-link").join("config");
+        std::os::unix::fs::symlink(dir.join("config"), &link).unwrap();
+        assert_eq!(folder_config_path(&link.join("config.yml"), &dir), None);
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(link.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn config_d_drop_ins_merge_in_lexical_order() {
         let dir = test_dir("config-d");
         let user = dir.join("config.yml");
         let workspace = dir.join("work");
         fs::create_dir_all(&workspace).unwrap();
+        ensure_config_dir(&folder_config_path(&user, &workspace).unwrap()).unwrap();
         fs::write(&user, "sandbox:\n  image: user-image\n  cpus: 2\n").unwrap();
         let drop_ins = dir.join("config.d");
         fs::create_dir_all(&drop_ins).unwrap();
@@ -1454,7 +1555,7 @@ mod tests {
         );
         // The workspace overlay still beats every drop-in.
         fs::write(
-            workspace.join(LOCAL_OVERLAY_FILE),
+            folder_config_path(&user, &workspace).unwrap(),
             "sandbox:\n  image: workspace-image\n",
         )
         .unwrap();
@@ -1579,16 +1680,17 @@ mod tests {
     #[test]
     fn init_writes_a_parseable_workspace_overlay_once() {
         let dir = test_dir("init");
+        let user = dir.join("config/config.yml");
         let workspace = dir.join("ws");
         fs::create_dir_all(&workspace).unwrap();
-        let path = init_workspace(&workspace).unwrap();
-        assert_eq!(path, workspace.join(LOCAL_OVERLAY_FILE));
+        let path = init_workspace(&user, &workspace).unwrap();
+        assert_eq!(path, folder_config_path(&user, &workspace).unwrap());
         // The starter file parses as an (empty) overlay over the defaults.
         let overlay = fs::read_to_string(&path).unwrap();
         let cfg = merge_configs(&[&overlay]).unwrap();
         validate(&cfg).unwrap();
         // A second init refuses to overwrite.
-        assert!(init_workspace(&workspace).is_err());
+        assert!(init_workspace(&user, &workspace).is_err());
         fs::remove_dir_all(&dir).ok();
     }
 
