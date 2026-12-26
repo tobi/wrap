@@ -89,7 +89,7 @@ wrap -c "$DIR"
 wrap -c "$DIR" omp
 ```
 
-Prints `fully attached` and owns the TTY. Use that when the user should see the session. Use methods when you only need a result. Entering recreates the session when the base snapshot, published ports, network allow/deny, secret structure (names, hosts, headers, skipped set), or agent host-copies changed since creation — config drift can never leave a stale policy or copy behind. Rotated secret values converge live without a recreate; guest `env`, cpus/memory, and the IPv4 preference apply live too. `--reset` forces a recreate on demand.
+Prints `fully attached` and owns the TTY. Use that when the user should see the session. Use methods when you only need a result. Entering recreates the session when the base snapshot, published ports, network allow/deny, secret structure (names, hosts, headers, skipped set), or agent host-copies changed since creation — config drift can never leave a stale policy or copy behind. Rotated secret values converge live without a recreate; guest `env`, cpus/memory, and the IPv4 preference apply live too. `--reset` forces a recreate on demand. Sessions in one folder share the VM and the last one out stops it; while others are inside, entry joins the VM as it is (with a warning when the config differs) and `--reset`/`--rebuild` are refused.
 
 ## Config
 

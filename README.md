@@ -62,6 +62,8 @@ A normal interactive `wrap` starts a login zsh session. The base prompt identifi
 [vm:project-name] ~/workspace ❯
 ```
 
+Run `wrap` in the same folder as often as you like: every shell, command and file method shares that folder's VM, and it stops when the last session leaves. While others are inside, a changed config is not applied (the new session joins the VM as it is and says so), and `--reset` and `--rebuild` are refused.
+
 ## Run an agent inside the VM
 
 `pi`, `omp`, `codex`, and `claude` are installed as guest commands. Choose one of them after `--`:
