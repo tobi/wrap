@@ -2,6 +2,8 @@ mod config;
 
 mod methods;
 
+mod presence;
+
 mod ui;
 
 use std::{
@@ -23,7 +25,9 @@ use microsandbox::{
     sandbox::{PullPolicy, SandboxStatus, StatVirtualization},
     size::SizeExt,
 };
+use presence::Presence;
 use sha2::{Digest, Sha256};
+use tokio::signal::unix::{SignalKind, signal};
 use ui::{CrossingKind, Live, Ui};
 
 /// Guest path of the bound project. It lives under the guest user's home so
@@ -34,6 +38,8 @@ pub(crate) const WORKSPACE: &str = "/home/user/workspace";
 const BASE_SNAPSHOT_PREFIX: &str = "wrap-image";
 const BASE_LAYOUT_LABEL: &str = "wrap.base-layout";
 const SECRET_VALUES_LABEL: &str = "wrap.secret-values";
+/// Set on a session VM whose egress is wide open.
+const OPEN_EGRESS_LABEL: &str = "wrap.open-egress";
 const SESSION_MEMORY_MIN_MIB: u32 = 4096;
 const ROOT_DISK_GIB: u32 = 16;
 /// Unprivileged guest identity baked into the image (passwordless sudo).
@@ -337,8 +343,17 @@ async fn run(cli: Cli, entry: Option<Entry>) -> Result<u8> {
     }
 
     if let Some(method) = fast_method(cli.rebuild, cli.reset, &cli.command) {
-        let sandbox = connect_existing(&cwd).await?;
-        return methods::run_method(&sandbox, method).await;
+        let name = sandbox_name(&cwd)?;
+        let ui = Ui::stderr();
+        let (here, gate) = Presence::join(&presence_dir(&name)?, || ui.warn(WAITING))?;
+        let result = async {
+            let sandbox = connect_existing(&cwd).await?;
+            drop(gate);
+            methods::run_method(&sandbox, method).await
+        }
+        .await;
+        leave(&ui, here, &name).await;
+        return result;
     }
 
     let Entry {
@@ -355,42 +370,95 @@ async fn run(cli: Cli, entry: Option<Entry>) -> Result<u8> {
     let host_copies = config::resolve_host_copies(&cfg, &host_home)?;
     let resources = vm_resources(&cli, &cfg)?;
 
-    let base_snapshot = ensure_base_snapshot(&ui, &cfg, cli.rebuild, &secrets).await?;
-    let base_layout = base_layout_identity(&base_snapshot, &cfg, &secrets);
-
     let name = sandbox_name(&cwd)?;
-    let (sandbox, kind) = open_or_create_session(
-        &ui,
-        &cli,
-        &cfg,
-        resources,
-        &base_snapshot.1,
-        &base_layout,
-        &name,
-        &cwd,
-        &secrets,
-    )
-    .await?;
-    apply_session_config(&ui, &sandbox, &cfg, &host_copies).await?;
-    ui.crossing(
-        &outer_hostname(),
-        &workspace_base(&cwd),
-        kind,
-        resources.cpus,
-        resources.memory,
-        resources.memory_max,
-    );
-    ui.exposures(&exposure_report(
-        &cfg,
-        &secrets,
-        &host_copies,
-        &loaded.sources,
-    ));
-    let code = enter_session(&ui, &cfg, &sandbox, &secrets, &cli.command).await?;
-    if let Err(err) = sandbox.request_stop().await {
+    let (here, gate) = Presence::join(&presence_dir(&name)?, || ui.warn(WAITING))?;
+    let others = here.others()?;
+    if others && (cli.reset || cli.rebuild) {
+        bail!("other wraps are using this folder's VM; leave them before --reset or --rebuild");
+    }
+    // Registered before anything starts: from here on, leaving cleans up.
+    here.stop_when_empty()?;
+    let mut hangup = signal(SignalKind::hangup()).context("watch for hangup")?;
+    let mut terminate = signal(SignalKind::terminate()).context("watch for termination")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("watch for interrupt")?;
+    let session = async {
+        // Closed until the VM is set up, so a second wrap waits for it.
+        let gate = gate;
+        let base_snapshot = ensure_base_snapshot(&ui, &cfg, cli.rebuild, &secrets).await?;
+        let base_layout = base_layout_identity(&base_snapshot, &cfg, &secrets);
+        let (sandbox, kind, as_is) = open_or_create_session(
+            &ui,
+            &cli,
+            &cfg,
+            resources,
+            &base_snapshot.1,
+            &base_layout,
+            &name,
+            &cwd,
+            &secrets,
+            others,
+        )
+        .await?;
+        if !as_is {
+            apply_session_config(&ui, &sandbox, &cfg, &host_copies).await?;
+        }
+        ui.crossing(
+            &outer_hostname(),
+            &workspace_base(&cwd),
+            kind,
+            resources.cpus,
+            resources.memory,
+            resources.memory_max,
+        );
+        // A VM joined as it is doesn't have this config: don't claim it does.
+        if !as_is {
+            ui.exposures(&exposure_report(
+                &cfg,
+                &secrets,
+                &host_copies,
+                &loaded.sources,
+            ));
+        }
+        drop(gate);
+        enter_session(&ui, &cfg, &sandbox, &secrets, &cli.command).await
+    };
+    let result = tokio::select! {
+        result = session => result,
+        _ = hangup.recv() => Ok(129),
+        _ = interrupt.recv() => Ok(130),
+        _ = terminate.recv() => Ok(143),
+    };
+    leave(&ui, here, &name).await;
+    result
+}
+
+const WAITING: &str = "waiting for another wrap in this folder to finish starting";
+
+/// Where the locks of VM `name` are, beside microsandbox's own state.
+fn presence_dir(name: &str) -> Result<PathBuf> {
+    Ok(dirs::home_dir()
+        .context("home directory")?
+        .join(".microsandbox/wrap")
+        .join(name))
+}
+
+/// Goes out of VM `name`, stopping it if this was the last one in.
+async fn leave(ui: &Ui, here: Presence, name: &str) {
+    let gate = match here.leave() {
+        Ok(Some(gate)) => gate,
+        Ok(None) => return,
+        Err(err) => return ui.warn(&format!("{err:#}")),
+    };
+    if let Ok(sandbox) = Sandbox::get(name).await
+        && matches!(
+            sandbox.status().await,
+            Ok(SandboxStatus::Running | SandboxStatus::Paused)
+        )
+        && let Err(err) = sandbox.request_stop().await
+    {
         ui.stop_failed(&err);
     }
-    Ok(code)
+    drop(gate);
 }
 
 async fn connect_existing(cwd: &Path) -> Result<Sandbox> {
@@ -402,10 +470,7 @@ async fn connect_existing(cwd: &Path) -> Result<Sandbox> {
             cwd.display()
         )
     })?;
-    // Methods are short-lived processes that never request a stop; the VM
-    // must outlive them or the next method finds a ghost "running" row whose
-    // process died with us.
-    resume_session(existing, Resume::Detached)
+    resume_session(existing)
         .await
         .context("could not start the VM; `wrap` once in that folder refreshes its secrets")
 }
@@ -1518,7 +1583,8 @@ async fn open_or_create_session(
     name: &str,
     cwd: &Path,
     secrets: &config::ResolvedSecrets,
-) -> Result<(Sandbox, CrossingKind)> {
+    others: bool,
+) -> Result<(Sandbox, CrossingKind, bool)> {
     let mut live = ui.start_task("session");
     let kind = if cli.reset {
         ui.setting_up_project();
@@ -1534,15 +1600,37 @@ async fn open_or_create_session(
             .labels;
         let current_base = labels.get(BASE_LAYOUT_LABEL).cloned();
         let current_values = labels.get(SECRET_VALUES_LABEL).cloned();
+        // Restarting or replacing it would cut off whoever else is inside.
+        let in_use = others
+            && matches!(
+                existing.status().await.context("read sandbox status")?,
+                SandboxStatus::Running | SandboxStatus::Paused
+            );
+        if in_use && current_base.as_deref() != Some(base_layout) {
+            if labels.contains_key(OPEN_EGRESS_LABEL) && !cfg.network.allow_everything {
+                ui.warn("the running VM has ALL egress open");
+            }
+            ui.warn(
+                "the config changed: joining the running VM as it is. It applies once every \
+                 wrap in this folder has exited.",
+            );
+            live.done();
+            return Ok((existing, CrossingKind::Reused, true));
+        }
         if current_base.as_deref() != Some(base_layout) {
             ui.setting_up_project();
             live.phase("updating base layout")?;
             CrossingKind::Reset
         } else {
             live.phase("enforcing vm resources")?;
-            let existing = enforce_session_resources(existing, resources).await?;
+            // New resources mean a restart, which waits for the others to leave.
+            let existing = if in_use {
+                existing
+            } else {
+                enforce_session_resources(existing, resources).await?
+            };
             live.phase("resuming vm")?;
-            let sandbox = match resume_session(existing, Resume::Attached).await {
+            let sandbox = match resume_session(existing).await {
                 Ok(sandbox) => sandbox,
                 Err(err) => {
                     live.fail("resume failed");
@@ -1555,7 +1643,7 @@ async fn open_or_create_session(
                 ui.warn(&format!("secret rotation failed: {err:#}"));
             }
             live.done();
-            return Ok((sandbox, CrossingKind::Reused));
+            return Ok((sandbox, CrossingKind::Reused, false));
         }
     } else {
         ui.setting_up_project();
@@ -1581,7 +1669,7 @@ async fn open_or_create_session(
         }
     };
     live.done();
-    Ok((sandbox, kind))
+    Ok((sandbox, kind, false))
 }
 
 async fn enforce_session_resources(existing: Sandbox, desired: VmResources) -> Result<Sandbox> {
@@ -1619,15 +1707,9 @@ async fn enforce_session_resources(existing: Sandbox, desired: VmResources) -> R
 /// How long to wait for a previous invocation's graceful shutdown to finish.
 const DRAIN_GRACE: Duration = Duration::from_secs(20);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Resume {
-    /// The VM's runtime is owned by this process (sessions: we stop it on exit).
-    Attached,
-    /// The VM keeps running after this process exits (methods).
-    Detached,
-}
-
-async fn resume_session(existing: Sandbox, mode: Resume) -> Result<Sandbox> {
+/// Starts a stopped VM detached: it must not die with the `wrap` that happened
+/// to start it while others are inside.
+async fn resume_session(existing: Sandbox) -> Result<Sandbox> {
     let status = existing.status().await.context("read sandbox status")?;
     let status = match status {
         // wrap requests a graceful stop and returns without waiting, so a
@@ -1643,14 +1725,11 @@ async fn resume_session(existing: Sandbox, mode: Resume) -> Result<Sandbox> {
         .context("refresh draining sandbox")?,
         other => other,
     };
-    match (status, mode) {
-        (SandboxStatus::Running | SandboxStatus::Paused, _) => Ok(existing),
-        (_, Resume::Attached) => Sandbox::start(existing.name())
+    match status {
+        SandboxStatus::Running | SandboxStatus::Paused => Ok(existing),
+        _ => Sandbox::start_detached(existing.name())
             .await
             .context("start existing sandbox"),
-        (_, Resume::Detached) => Sandbox::start_detached(existing.name())
-            .await
-            .context("start existing sandbox (detached)"),
     }
 }
 
@@ -1718,8 +1797,14 @@ async fn create_session(
         builder = builder.port(port.host, port.guest);
     }
 
+    if cfg.network.allow_everything {
+        builder = builder.label(OPEN_EGRESS_LABEL, "true");
+    }
     builder = apply_secrets(builder, secrets);
-    let sandbox = builder.create().await.context("create session sandbox")?;
+    let sandbox = builder
+        .create_detached()
+        .await
+        .context("create session sandbox")?;
     if user == GUEST_USER {
         align_guest_identity(&sandbox, identity).await?;
     }
