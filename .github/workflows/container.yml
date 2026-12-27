@@ -81,6 +81,9 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # A version tag would otherwise also move `latest` to this image,
+          # over the base one.
+          flavor: latest=false
           tags: |
             type=ref,event=branch,suffix=-desktop
             type=ref,event=tag,suffix=-desktop
