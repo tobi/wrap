@@ -133,6 +133,18 @@ The desktop image builds its viewer, [voxl](https://github.com/tembo/voxl), from
 
 `make test-images` builds both images and tests lazy installs, automatic upgrades, exact pins, HOME overrides, and offline desktop startup, then drives the desktop as an agent would: a GTK app typed into and clicked through `agent-desktop`, Chrome's page on the accessibility tree, a whole-screen capture, the clipboard, both CLIs under a bot's own HOME, and an accessibility bus that comes back after its launcher is killed. The viewer is checked the way a person uses it: its password, the sign-in link, other sites' pages turned away, an H.264 stream that the image's own Chrome decodes, input over the socket, and a loopback port publish from the host. Use `make test-images CONTAINER_ENGINE=podman` for Podman.
 
+## Desktop
+
+```bash
+wrap desktop                 # a desktop in your browser; Ctrl-C shuts it down
+wrap desktop --bg            # leave it running; `wrap desktop --stop` ends it
+wrap desktop --host 0.0.0.0 --port 8000
+```
+
+Chromium, a terminal and Thunar (on `~/Downloads`) run in this folder's VM and are composited in your browser by [wland](https://github.com/pithings/wland). Nothing for it is downloaded or running until you ask: the first `wrap desktop` in a VM installs the apps and wland (about 250 MB). It is the same VM your other wrap sessions use, so an agent in `wrap pi` and the desktop see the same machine.
+
+wrap serves it on `127.0.0.1:6080` (or any free port) and prints a link with a token; without the token nothing gets through. Nothing is published from the VM: each connection is carried into it by wrap and ends with it. With `--host` on a network address the traffic is plain HTTP, so put a tunnel or an HTTPS proxy in front.
+
 ## Desktop image
 
 `ghcr.io/tobi/wrap:desktop` (`Containerfile.desktop`) layers a headless desktop on the base image:
@@ -146,20 +158,7 @@ The desktop image builds its viewer, [voxl](https://github.com/tembo/voxl), from
 - View and drive it in a browser with [voxl](https://github.com/tembo/voxl) on port 6080: the desktop as H.264 over one WebSocket (decoded with WebCodecs), with keyboard, mouse, clipboard and file transfers back. Publish the port in `~/.config/wrap/config.yml` (the host side is loopback-only) and open the link `wrap-desktop url` prints, `http://127.0.0.1:6080/?token=…`. The password is `WRAP_DESKTOP_PASSWORD`, else one made up on the first start and kept in `/var/lib/wrap-desktop/<uid>/password` (`wrap-desktop password` prints it). Everything but `/healthz` and the page's scripts needs it, and voxl turns away other sites' pages.
 - The viewer page decodes with WebCodecs, which browsers only allow in a secure context: open it on `127.0.0.1`/`localhost` or over HTTPS, not plain HTTP on another address. Behind an HTTPS proxy such as `tailscale serve`, pass `wrap-desktop url https://NAME` and let voxl answer for the name with `WRAP_DESKTOP_VOXL_ARGS=--allowed-hosts=NAME` (it takes any `voxl --help` flag, e.g. `--read-only`). `WRAP_DESKTOP_VIEWER_PORT` moves it (empty or `0` disables it). Scripts and agents can use the same server, e.g. `curl -u ":$(wrap-desktop password)" localhost:6080/screenshot`, or `/wait`, which returns once the screen has settled.
 
-Use it from wrap:
-
-```yaml
-# ~/.config/wrap/config.yml
-sandbox:
-  image: ghcr.io/tobi/wrap:desktop
-network:
-  ports: [6080]        # host 127.0.0.1:6080 -> guest viewer; "HOST:GUEST" also works
-```
-
-```bash
-wrap -- agent-browser open https://example.com     # acts in the shared desktop Chrome
-wrap -- wrap-desktop url                           # open this link to watch or take over
-```
+wrap itself no longer starts this image's desktop from login shells (`wrap desktop`, above, is how to get one there). To use this image's XFCE and voxl under wrap, set it as `sandbox.image`, publish port 6080 and run `wrap -- wrap-desktop start`.
 
 Or standalone:
 
@@ -269,6 +268,7 @@ wrap --rebuild     # rebuild the shared base layers
 wrap --cpus 8      # override project VM CPUs
 wrap --memory 8192 # set the project VM memory ceiling in MiB
 wrap -c DIR ...    # target an existing VM for a method call
+wrap desktop       # a desktop in your browser (--bg, --stop, --host, --port)
 wrap init          # write a config for this folder; exits without booting a VM
 wrap allow HOST    # append HOST to network.allow in that config (-g for global)
 wrap log           # denied egress requests from this session's logs (--tail N, --follow)

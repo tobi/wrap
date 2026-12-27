@@ -1,5 +1,7 @@
 mod config;
 
+mod desktop;
+
 mod methods;
 
 mod presence;
@@ -7,6 +9,7 @@ mod presence;
 mod ui;
 
 use std::{
+    ffi::OsString,
     fs,
     future::Future,
     io::{self, IsTerminal, Write},
@@ -27,7 +30,6 @@ use microsandbox::{
 };
 use presence::Presence;
 use sha2::{Digest, Sha256};
-use tokio::signal::unix::{SignalKind, signal};
 use ui::{CrossingKind, Live, Ui};
 
 /// Guest path of the bound project. It lives under the guest user's home so
@@ -149,6 +151,29 @@ enum Subcommand {
     /// resolved values never appear. (Use `wrap -- config` to run `config`
     /// inside the guest.)
     Config,
+    /// A desktop in your browser: Chromium, a terminal and a file manager in
+    /// the VM, composited by wland. Runs until Ctrl-C, then shuts down.
+    /// (Use `wrap -- desktop` to run `desktop` inside the guest.)
+    Desktop {
+        /// Leave it running and return.
+        #[arg(long)]
+        bg: bool,
+        /// Stop this folder's desktop.
+        #[arg(long, conflicts_with = "bg")]
+        stop: bool,
+        /// Address to serve on. Anyone who can reach it still needs the link.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to serve on [default: 6080, or any free one].
+        #[arg(long)]
+        port: Option<u16>,
+        /// Print the link without opening a browser.
+        #[arg(long)]
+        no_open: bool,
+        /// The background half of `--bg`.
+        #[arg(long, hide = true)]
+        daemon: bool,
+    },
     /// Show requests the sandbox denied, newest last, without booting a
     /// VM. Reads this workspace's session logs. (Use `wrap -- log` to
     /// run `log` inside the guest.)
@@ -194,11 +219,14 @@ fn start() -> Result<u8> {
         // SAFETY: no other thread exists yet; the runtime starts below.
         unsafe { export_secrets(&entry.secrets) };
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("start async runtime")?
-        .block_on(run(cli, entry))
+        .context("start async runtime")?;
+    let outcome = runtime.block_on(run(cli, entry));
+    // A disconnect can leave a blocking read of stdin behind; don't wait on it.
+    runtime.shutdown_timeout(Duration::from_millis(200));
+    outcome
 }
 
 fn workspace_dir(cli: &Cli) -> Result<PathBuf> {
@@ -218,7 +246,14 @@ fn explicit_config(cli: &Cli) -> Option<PathBuf> {
 
 /// Load config and resolve secrets for the runs that may start a VM.
 fn prepare(cli: &Cli) -> Result<Option<Entry>> {
-    if cli.skill || cli.subcommand.is_some() {
+    // `desktop` enters the VM too, except for the halves that only manage a
+    // running one.
+    let enters = match cli.subcommand {
+        None => true,
+        Some(Subcommand::Desktop { bg, stop, .. }) => !bg && !stop,
+        Some(_) => false,
+    };
+    if cli.skill || !enters {
         return Ok(None);
     }
     let cwd = workspace_dir(cli)?;
@@ -356,6 +391,100 @@ async fn run(cli: Cli, entry: Option<Entry>) -> Result<u8> {
         return result;
     }
 
+    if let Some(Subcommand::Desktop {
+        bg,
+        stop,
+        ref host,
+        port,
+        no_open,
+        daemon,
+    }) = cli.subcommand
+    {
+        let name = sandbox_name(&cwd)?;
+        if stop {
+            return stop_desktop(&name);
+        }
+        if bg {
+            return desktop_in_background(&name, !no_open);
+        }
+        let (lock, free) = desktop::lock(&name)?;
+        if !free {
+            return show_running_desktop(&name, !no_open);
+        }
+        fs::write(
+            desktop::state_file(&name, "desktop.pid")?,
+            std::process::id().to_string(),
+        )
+        .context("record desktop process")?;
+        // Fail on a taken port before spending time on the VM.
+        let listener = desktop::listen(host, port).await?;
+        let ui = Ui::stderr();
+        let disconnect = disconnected(daemon)?;
+        tokio::pin!(disconnect);
+        let (here, gate, others) = enter_vm(&ui, &cli, &name)?;
+        // `biased`: a build handles Ctrl-C itself and cleans up after it.
+        let up = tokio::select! {
+            biased;
+            up = bring_up(&ui, &cli, &cwd, entry, &name, others, gate) => up.map(Some),
+            _ = &mut disconnect => Ok(None),
+        };
+        let outcome = match up {
+            Ok(Some(up)) => {
+                desktop::serve(&ui, up.sandbox, &name, listener, !no_open, &mut disconnect).await
+            }
+            Ok(None) => Ok(()),
+            Err(err) => Err(err),
+        };
+        leave(&ui, here, &name).await;
+        drop(lock);
+        return outcome.map(|()| 0);
+    }
+
+    let name = sandbox_name(&cwd)?;
+    let ui = Ui::stderr();
+    let (here, gate, others) = enter_vm(&ui, &cli, &name)?;
+    let disconnect = disconnected(false)?;
+    let session = async {
+        let up = bring_up(&ui, &cli, &cwd, entry, &name, others, gate).await?;
+        enter_session(&ui, &up.cfg, &up.sandbox, &up.secrets, &cli.command).await
+    };
+    let result = tokio::select! {
+        result = session => result,
+        code = disconnect => Ok(code),
+    };
+    leave(&ui, here, &name).await;
+    result
+}
+
+/// Join this folder's VM. The returned gate stays closed until it is set up,
+/// so a second wrap waits for that.
+fn enter_vm(ui: &Ui, cli: &Cli, name: &str) -> Result<(Presence, presence::Gate, bool)> {
+    let (here, gate) = Presence::join(&presence_dir(name)?, || ui.warn(WAITING))?;
+    let others = here.others()?;
+    if others && (cli.reset || cli.rebuild) {
+        bail!("other wraps are using this folder's VM; leave them before --reset or --rebuild");
+    }
+    // Registered before anything starts: from here on, leaving cleans up.
+    here.stop_when_empty()?;
+    Ok((here, gate, others))
+}
+
+struct Up {
+    sandbox: Sandbox,
+    cfg: config::Config,
+    secrets: config::ResolvedSecrets,
+}
+
+/// Get this folder's VM running and configured, and say what it can reach.
+async fn bring_up(
+    ui: &Ui,
+    cli: &Cli,
+    cwd: &Path,
+    entry: Option<Entry>,
+    name: &str,
+    others: bool,
+    gate: presence::Gate,
+) -> Result<Up> {
     let Entry {
         loaded, secrets, ..
     } = entry.context("no config loaded")?;
@@ -365,71 +494,51 @@ async fn run(cli: Cli, entry: Option<Entry>) -> Result<u8> {
     if cli.network_allow_everything {
         cfg.network.allow_everything = true;
     }
-    let ui = Ui::stderr();
     let host_home = dirs::home_dir().context("home directory")?;
     let host_copies = config::resolve_host_copies(&cfg, &host_home)?;
-    let resources = vm_resources(&cli, &cfg)?;
+    let resources = vm_resources(cli, &cfg)?;
 
-    let name = sandbox_name(&cwd)?;
-    let (here, gate) = Presence::join(&presence_dir(&name)?, || ui.warn(WAITING))?;
-    let others = here.others()?;
-    if others && (cli.reset || cli.rebuild) {
-        bail!("other wraps are using this folder's VM; leave them before --reset or --rebuild");
+    let base_snapshot = ensure_base_snapshot(ui, &cfg, cli.rebuild, &secrets).await?;
+    let base_layout = base_layout_identity(&base_snapshot, &cfg, &secrets);
+    let (sandbox, kind, as_is) = open_or_create_session(
+        ui,
+        cli,
+        &cfg,
+        resources,
+        &base_snapshot.1,
+        &base_layout,
+        name,
+        cwd,
+        &secrets,
+        others,
+    )
+    .await?;
+    if !as_is {
+        apply_session_config(ui, &sandbox, &cfg, &host_copies).await?;
     }
-    // Registered before anything starts: from here on, leaving cleans up.
-    here.stop_when_empty()?;
-    let mut hangup = signal(SignalKind::hangup()).context("watch for hangup")?;
-    let mut terminate = signal(SignalKind::terminate()).context("watch for termination")?;
-    let mut interrupt = signal(SignalKind::interrupt()).context("watch for interrupt")?;
-    let session = async {
-        // Closed until the VM is set up, so a second wrap waits for it.
-        let gate = gate;
-        let base_snapshot = ensure_base_snapshot(&ui, &cfg, cli.rebuild, &secrets).await?;
-        let base_layout = base_layout_identity(&base_snapshot, &cfg, &secrets);
-        let (sandbox, kind, as_is) = open_or_create_session(
-            &ui,
-            &cli,
+    ui.crossing(
+        &outer_hostname(),
+        &workspace_base(cwd),
+        kind,
+        resources.cpus,
+        resources.memory,
+        resources.memory_max,
+    );
+    // A VM joined as it is doesn't have this config: don't claim it does.
+    if !as_is {
+        ui.exposures(&exposure_report(
             &cfg,
-            resources,
-            &base_snapshot.1,
-            &base_layout,
-            &name,
-            &cwd,
             &secrets,
-            others,
-        )
-        .await?;
-        if !as_is {
-            apply_session_config(&ui, &sandbox, &cfg, &host_copies).await?;
-        }
-        ui.crossing(
-            &outer_hostname(),
-            &workspace_base(&cwd),
-            kind,
-            resources.cpus,
-            resources.memory,
-            resources.memory_max,
-        );
-        // A VM joined as it is doesn't have this config: don't claim it does.
-        if !as_is {
-            ui.exposures(&exposure_report(
-                &cfg,
-                &secrets,
-                &host_copies,
-                &loaded.sources,
-            ));
-        }
-        drop(gate);
-        enter_session(&ui, &cfg, &sandbox, &secrets, &cli.command).await
-    };
-    let result = tokio::select! {
-        result = session => result,
-        _ = hangup.recv() => Ok(129),
-        _ = interrupt.recv() => Ok(130),
-        _ = terminate.recv() => Ok(143),
-    };
-    leave(&ui, here, &name).await;
-    result
+            &host_copies,
+            &loaded.sources,
+        ));
+    }
+    drop(gate);
+    Ok(Up {
+        sandbox,
+        cfg,
+        secrets,
+    })
 }
 
 const WAITING: &str = "waiting for another wrap in this folder to finish starting";
@@ -459,6 +568,107 @@ async fn leave(ui: &Ui, here: Presence, name: &str) {
         ui.stop_failed(&err);
     }
     drop(gate);
+}
+
+/// Resolves, with the exit code to use, when this process is told to go: the
+/// terminal closing, `kill`, or Ctrl-C outside an attached session.
+fn disconnected(ignore_hangup: bool) -> Result<impl Future<Output = u8>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hangup = signal(SignalKind::hangup()).context("watch SIGHUP")?;
+    let mut terminate = signal(SignalKind::terminate()).context("watch SIGTERM")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("watch SIGINT")?;
+    Ok(async move {
+        loop {
+            tokio::select! {
+                _ = hangup.recv() => if !ignore_hangup { return 129 },
+                _ = terminate.recv() => return 143,
+                _ = interrupt.recv() => return 130,
+            }
+        }
+    })
+}
+
+fn show_running_desktop(name: &str, open: bool) -> Result<u8> {
+    let url = fs::read_to_string(desktop::state_file(name, "desktop.url")?)
+        .context("this folder's desktop is still starting; try again in a moment")?;
+    println!("desktop: {url}");
+    eprintln!("already running; `wrap desktop --stop` shuts it down");
+    if open {
+        desktop::open_browser(&url);
+    }
+    Ok(0)
+}
+
+/// Start the desktop in a process of its own and wait until it is serving.
+fn desktop_in_background(name: &str, open: bool) -> Result<u8> {
+    use std::os::unix::process::CommandExt;
+    let (lock, free) = desktop::lock(name)?;
+    if !free {
+        return show_running_desktop(name, open);
+    }
+    drop(lock);
+    let url_file = desktop::state_file(name, "desktop.url")?;
+    let _ = fs::remove_file(&url_file);
+    let log_path = desktop::state_file(name, "desktop.log")?;
+    let log =
+        fs::File::create(&log_path).with_context(|| format!("create {}", log_path.display()))?;
+    let args = background_args(std::env::args_os().skip(1));
+    let mut child = std::process::Command::new(std::env::current_exe().context("own path")?)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone().context("share log")?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .context("start the background desktop")?;
+    let mut shown = 0;
+    loop {
+        // Relay its progress: a first run builds a VM and installs apps.
+        let progress = fs::read(&log_path).unwrap_or_default();
+        io::stderr().write_all(&progress[shown.min(progress.len())..])?;
+        shown = progress.len();
+        if let Ok(url) = fs::read_to_string(&url_file)
+            && !url.is_empty()
+        {
+            eprintln!("running in the background; `wrap desktop --stop` shuts it down");
+            if open {
+                desktop::open_browser(&url);
+            }
+            return Ok(0);
+        }
+        if let Some(status) = child.try_wait().context("watch the background desktop")? {
+            bail!("the desktop exited ({status}); see {}", log_path.display());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// This command line, turned into the background half of `--bg`.
+fn background_args(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    args.filter(|arg| arg != "--bg" && arg != "--no-open")
+        .chain(["--daemon", "--no-open"].map(OsString::from))
+        .collect()
+}
+
+fn stop_desktop(name: &str) -> Result<u8> {
+    let (lock, free) = desktop::lock(name)?;
+    if free {
+        eprintln!("no desktop is running for this folder");
+        return Ok(0);
+    }
+    // The lock is held, so the recorded process is the one holding it.
+    let pid = fs::read_to_string(desktop::state_file(name, "desktop.pid")?)
+        .context("read the desktop's process id")?;
+    let killed = std::process::Command::new("kill")
+        .arg(pid.trim())
+        .status()
+        .context("run kill")?;
+    if !killed.success() {
+        bail!("could not stop the desktop (process {})", pid.trim());
+    }
+    lock.lock().context("wait for the desktop to stop")?;
+    eprintln!("desktop stopped");
+    Ok(0)
 }
 
 async fn connect_existing(cwd: &Path) -> Result<Sandbox> {
@@ -1789,6 +1999,9 @@ async fn create_session(
         builder = builder.volume("/etc/localtime", |v| v.bind(localtime).readonly());
     }
 
+    // The desktop image starts its desktop from every login shell unless told
+    // not to; `wrap desktop` is how to ask for one.
+    builder = builder.env("WRAP_DESKTOP_AUTOSTART", "0");
     for (key, value) in &cfg.env {
         builder = builder.env(key, value);
     }
@@ -2802,6 +3015,23 @@ mod tests {
 
         let outside = chown_to_guest_user("/opt/state");
         assert_eq!(outside, "chown -R user:user /opt/state\n");
+    }
+
+    #[test]
+    fn the_background_desktop_takes_each_flag_once() {
+        let args = ["desktop", "--bg", "--no-open", "--port", "7000"].map(OsString::from);
+        assert_eq!(
+            background_args(args.into_iter()),
+            ["desktop", "--port", "7000", "--daemon", "--no-open"]
+        );
+        Cli::try_parse_from(
+            std::iter::once(OsString::from("wrap")).chain(background_args(
+                ["desktop", "--bg", "--no-open"]
+                    .map(OsString::from)
+                    .into_iter(),
+            )),
+        )
+        .unwrap();
     }
 
     #[test]
